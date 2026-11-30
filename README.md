@@ -58,3 +58,7 @@ data/       invented reference base and demo batch
 ## About me
 
 Illia Baltin, QA engineer (7+ years, fintech and billing) with a Master's in finance. I test APIs, MCP servers and web apps, and automate spreadsheet and ERP routines. Available for freelance work on [Upwork](https://www.upwork.com/) and [Fiverr](https://www.fiverr.com/illiabaltin).
+
+Need something like this for your own data? Fixed-price services on Fiverr:
+- [Reconcile your bank statements and invoices in Excel or Google Sheets](https://www.fiverr.com/illiabaltin/reconcile-your-bank-statements-and-invoices-in-excel-or-google-sheets)
+- [Test your website or Android app and report bugs with screenshots](https://www.fiverr.com/illiabaltin/test-your-website-or-android-app-and-report-bugs-with-screenshots)
