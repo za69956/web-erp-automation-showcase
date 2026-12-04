@@ -1,6 +1,6 @@
-# Web ERP automation showcase (Playwright + Python)
+# Web ERP automation showcase (Playwright + Python + MCP)
 
-**Automating data entry and reconciliation in a browser-only ERP that has no API, no stable element ids and no undo.**
+**Automating data entry and reconciliation in a browser-only ERP that has no API, no stable element ids and no undo, and giving an AI agent safe, verified access to it over MCP.**
 
 At my finance day job I automated document entry in a closed web accounting ERP: supplier invoices and service acts, financial commitments, payment orders, bank-statement import, downloading attachments, and evening reconciliation against the trial balance. That work grew to about 20 scripts and several hundred checks, and it runs on real documents every day.
 
@@ -28,7 +28,7 @@ That code and its data are private. This repository rebuilds the core techniques
 pip install -r requirements.txt
 python -m playwright install chromium
 
-python -m pytest -q                      # 18 tests: unit + end-to-end in a real browser
+python -m pytest -q                      # 31 tests: unit, end-to-end in a real browser, MCP
 
 python app/server.py &                   # mock ERP on http://127.0.0.1:5055
 python -m erp_bot.run data/batch_demo.json
@@ -45,14 +45,74 @@ The demo batch has five invoices and is meant to show the safety net: two are en
 
 Two of these tests failed on the first run and exposed real bugs in the bot: a bare typed code was accepted as a selection, and a duplicate in the batch blocked the first copy as well as the second. Both are fixed and stay covered.
 
+## MCP server: letting an AI agent use the ERP without lying about the books
+
+`mcp_server/` puts the same bot behind an [MCP](https://modelcontextprotocol.io) server, so an AI agent (Claude, ChatGPT, any MCP client) can work with a system that has no API.
+
+The risk with an agent in accounting is not a crash. It is a quiet wrong answer: the agent says "posted" when nothing was saved, or says "failed", retries, and posts the invoice twice. Every guard below exists for one of those cases, and each has a test that drives the server through a real MCP client over stdio.
+
+| Tool | Writes? | What it does |
+|---|---|---|
+| `list_contracts` | no | Contracts with supplier, allowed budget code and remaining balance after what is already in the ERP |
+| `contract_balance` | no | Remaining balance and what is already entered for one contract |
+| `precheck_invoices` | no | The precheck rules plus "already in the ERP ledger", for a whole batch |
+| `day_check` | no | What this server entered vs. the ERP ledger: missing, duplicates, differences, manual entries |
+| `enter_invoice` | **yes** | Two calls: a dry run that returns a one-time token, then the entry with that token |
+
+| What could go wrong | How the server prevents it | Test |
+|---|---|---|
+| Agent writes without the user seeing it | Writing needs a token that only a dry run issues | `test_write_needs_the_token_from_a_dry_run` |
+| User approves 1 250.40, agent enters 12 504.00 | The token is bound to the exact invoice; any change needs a new dry run | `test_token_is_bound_to_the_exact_invoice` |
+| Form looked right, ERP stored something else | "saved" only after the document is read back from the ERP ledger with the right amount and code | `test_saved_is_read_back_from_the_ledger`, `test_wrong_value_in_erp_is_not_reported_as_saved` |
+| ERP saved it but the response was lost (504) | On an error the ledger is checked; the document is found and recorded as saved, so the agent does not retry | `test_lost_response_is_not_reported_as_failure` |
+| Retry or repeated call | Idempotent: a second call returns `already_entered` and writes nothing | `test_token_works_once_and_a_repeat_does_not_duplicate` |
+| Invoice already keyed in by hand, or the journal was lost | The ERP ledger is checked too, not only the server's own journal | `test_manual_entry_in_erp_blocks_a_second_copy` |
+| Wrong budget code, contract over its balance | Precheck runs before any token is issued; balance counts what is already in the ERP | `test_precheck_blocks_before_any_token`, `test_balance_counts_what_is_already_in_the_erp` |
+
+Only `enter_invoice` is marked as writing (`readOnlyHint: false`, `idempotentHint: true`); writes run one at a time. To make the failure cases testable, the mock ERP can lose a response or store a wrong code on demand (`app.config["FAULT"]`). I checked that the tests have teeth: removing the ledger check after an error, or the value comparison after a save, makes the matching test fail.
+
+A real session (the ERP was told to lose the response to the save):
+
+```text
+>>> enter_invoice {"invoice": {"contract": "C-101", "doc_no": "INV-7001", "amount": 1250.4, "budget_code": "6210.600", ...}}
+{"status": "dry_run", "contract_remaining_after": 23749.6, "confirm_token": "sj9GFv3kVnEusBTp",
+ "message": "Nothing was written. Show this to the user; to enter it, call again with the same invoice and confirm_token. ..."}
+
+>>> enter_invoice {... same invoice ..., "confirm_token": "sj9GFv3kVnEusBTp"}
+{"status": "saved", "erp_id": 1001,
+ "verified": "read back from the ERP ledger: amount and budget code match",
+ "note": "The ERP answered 'Error: Gateway timeout', but the document is in the ledger exactly once with the right values. Recorded as saved; do not retry."}
+
+>>> enter_invoice {... same invoice ...}
+{"status": "already_entered", "erp_id": 1001, "message": "This document was entered and verified earlier. Nothing was done."}
+```
+
+Run it against the mock ERP (`python app/server.py` first), for example from Claude Desktop:
+
+```json
+{
+  "mcpServers": {
+    "ledgerweb": {
+      "command": "python",
+      "args": ["-m", "mcp_server"],
+      "cwd": "/path/to/web-erp-automation-showcase",
+      "env": {"LEDGERWEB_URL": "http://127.0.0.1:5055"}
+    }
+  }
+}
+```
+
+`LEDGERWEB_CDP` attaches to a Chrome you already logged into, as the batch runner does. In my real job the ERP holds public-sector financial data, so this server stays a demo: an agent there would need the employer's approval, an on-premise model and read-only tools first.
+
 ## Structure
 
 ```
-app/        LedgerWeb mock ERP (Flask + plain JS)
-erp_bot/    Playwright bot, batch runner, journal
-recon/      precheck before entry, evening reconciliation
-tests/      pytest unit + end-to-end tests
-data/       invented reference base and demo batch
+app/          LedgerWeb mock ERP (Flask + plain JS), with switchable faults for tests
+erp_bot/      Playwright bot, batch runner, journal
+recon/        precheck before entry, evening reconciliation
+mcp_server/   MCP server: four read tools, one guarded and verified write tool
+tests/        pytest unit, end-to-end and MCP tests
+data/         invented reference base and demo batch
 ```
 
 ## About me
