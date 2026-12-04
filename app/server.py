@@ -6,6 +6,11 @@ It copies the awkward parts of the real thing on purpose:
   so typing "6210" can silently pick a different code;
 - the server accepts duplicate documents, so duplicate protection is the bot's job;
 - the page talks to the server through one generic endpoint (/api/request).
+
+Tests can also switch on one fault at a time with app.config["FAULT"]:
+- "lost_response": the document IS saved, but the page gets a gateway error,
+  so the caller cannot tell whether the save happened;
+- "wrong_code": the document is saved with a different budget code than the one sent.
 """
 from __future__ import annotations
 
@@ -36,6 +41,7 @@ CONTRACTS = {
 def create_app() -> Flask:
     app = Flask(__name__)
     app.config["DOCS"] = []
+    app.config["FAULT"] = None
     ids = itertools.count(1001)
 
     def rid() -> str:
@@ -78,7 +84,12 @@ def create_app() -> Flask:
             "budget_code": values["Budget code"].split(" ")[0],
             "saved_on": date.today().isoformat(),
         }
+        fault = app.config["FAULT"]
+        if fault == "wrong_code":
+            doc["budget_code"] = next(c for c, _ in BUDGET_CODES if c != doc["budget_code"])
         app.config["DOCS"].append(doc)
+        if fault == "lost_response":
+            return jsonify(ok=False, error="Gateway timeout"), 504
         return jsonify(ok=True, id=doc["id"])
 
     @app.get("/api/docs")
@@ -97,6 +108,7 @@ def create_app() -> Flask:
     @app.post("/api/reset")
     def reset():
         app.config["DOCS"].clear()
+        app.config["FAULT"] = None
         return jsonify(ok=True)
 
     return app
